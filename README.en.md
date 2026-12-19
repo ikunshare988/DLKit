@@ -6,6 +6,8 @@ A multi-purpose downloader for Windows: segmented direct downloads, download-pag
 
 [Download](https://github.com/ikunshare988/DLKit/releases) · [Command line](#command-line) · [Limitations](#limitations)
 
+![DLKit main window](docs/main.png)
+
 What it is for:
 
 - **Per-IP throttling**: files are split into blocks and fetched in parallel; when a mirror exists, blocks are spread across sources so the total can add up
