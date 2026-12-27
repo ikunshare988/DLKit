@@ -22,6 +22,8 @@ jobs:
           $f = ".github/release-notes/${{ github.ref_name }}.md"
           if (-not (Test-Path $f)) { throw "缺少版本说明：$f" }
           Get-Content $f
+          $version = (cargo metadata --manifest-path ui/Cargo.toml --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Tag 和 Cargo 版本不匹配" }
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -47,6 +49,16 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item ui\target\release\dlkit.exe dist\DLKit-enhanced.exe
+
+      - name: 验证两个版本的断点续传与文件完整性
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          foreach ($exe in "dist/DLKit.exe", "dist/DLKit-enhanced.exe") {
+            python tools/resume_check.py $exe
+            if ($LASTEXITCODE -ne 0) { throw "$exe 续传测试失败" }
+          }
 
       - name: 打包依赖组合包
         shell: pwsh

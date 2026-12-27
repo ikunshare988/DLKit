@@ -13,7 +13,13 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+use reqwest::header::{
+    ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE,
+    LAST_MODIFIED, RANGE,
+};
+
+mod pool;
+pub use pool::run_pool;
 
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
@@ -106,6 +112,35 @@ pub struct Task {
     #[cfg(feature = "enhanced")]
     pub rate: Option<Arc<TaskRate>>,
     pub started: Instant,
+    /// 基准测试用：本次任务观测到的最高速度（MB/s），刷新进度/网络速度时更新
+    pub peak_speed: f64,
+    /// 基准测试用：首字节到达耗时（毫秒，自任务启动起算；0 = 未测到）
+    pub ttfb_ms: u64,
+    /// 基准测试用：下载进度首次达到 90% 的时刻（毫秒，自任务启动起算；0 = 未记录）
+    pub t90_ms: u64,
+    /// 基准测试用：下载线程结束时自任务启动起的耗时（毫秒；0 = 未记录）
+    pub finish_ms: u64,
+    /// 基准测试用：每条流速度直方图累计值（档位见 FLOW_BUCKET_LABELS）
+    pub flow_hist: [u32; FLOW_BUCKETS],
+    /// 基准测试用：直方图累计采样到的流次数
+    pub flow_samples: u32,
+}
+
+/// `--bench` 每流速度直方图档位边界（MB/s）与标签
+pub const FLOW_BUCKET_EDGES: [f64; 9] = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+// 档位标签只有增强版的 --bench 输出用到，轻量版保留定义但不读取
+#[cfg_attr(not(feature = "enhanced"), allow(dead_code))]
+pub const FLOW_BUCKET_LABELS: [&str; 10] = [
+    "<0.1", "0.1-0.25", "0.25-0.5", "0.5-1", "1-2", "2-4", "4-8", "8-16", "16-32", ">=32",
+];
+pub const FLOW_BUCKETS: usize = 10;
+
+/// 按速度（MB/s）落到直方图档位（0..FLOW_BUCKETS）
+pub fn flow_bucket(mbps: f64) -> usize {
+    FLOW_BUCKET_EDGES
+        .iter()
+        .position(|&e| mbps < e)
+        .unwrap_or(FLOW_BUCKETS - 1)
 }
 
 /// 单任务令牌桶：按 profile 的 limit_mbps 卡住这条任务，不影响其他任务
@@ -172,6 +207,12 @@ impl Task {
             #[cfg(feature = "enhanced")]
             rate: None,
             started: Instant::now(),
+            peak_speed: 0.0,
+            ttfb_ms: 0,
+            t90_ms: 0,
+            finish_ms: 0,
+            flow_hist: [0; FLOW_BUCKETS],
+            flow_samples: 0,
         }
     }
 }
@@ -492,6 +533,7 @@ pub(crate) fn decode_percent(s: &str) -> String {
 
 /// 域名解析到回环地址时返回该域名（可能是 hosts 屏蔽，也可能是本地加速器如 Watt Toolkit）。
 /// 是否真的不可用要由 probe 的实际响应判断，不能一律拒绝。
+#[allow(dead_code)]
 fn loopback_host(url: &str) -> Option<String> {
     use std::net::ToSocketAddrs;
     let host = host_of(url)?;
@@ -584,6 +626,7 @@ fn challenge_text(status: u16) -> String {
 
 /// 判断响应头是不是人机验证/风控拦截页。
 /// 命中后应立即失败并给指引，而不是像普通 403 一样重试——重试只会加深拦截。
+#[allow(dead_code)]
 fn challenge_hint(status: u16, h: &BTreeMap<String, String>) -> Option<String> {
     let low = |k: &str| {
         h.get(k)
@@ -627,6 +670,7 @@ fn challenge_hint_resp(r: &reqwest::blocking::Response) -> Option<String> {
 }
 
 // ---------------- 探测 ----------------
+#[allow(dead_code)]
 pub struct Probe {
     pub url: String,
     pub size: u64,
@@ -636,6 +680,7 @@ pub struct Probe {
     pub probe_ms: u128,
 }
 
+#[allow(dead_code)]
 pub fn probe(url: &str, headers: &BTreeMap<String, String>) -> Result<Probe, EngErr> {
     let t_begin = Instant::now();
     let loop_host = loopback_host(url);
@@ -914,6 +959,15 @@ impl Limiter {
     }
 }
 
+/// RAII 并发名额：持有期间占一个在途名额，离开作用域自动归还。
+/// 保证 fetch_range 里所有提前 return / continue 的分支都不会漏掉 release。
+struct LimitGuard<'a>(&'a Limiter);
+impl Drop for LimitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 // ---------------- 全局限速 ----------------
 // 所有内置引擎的连接共享一个令牌桶：每个分块读完一批字节后按时长等待，
 // 保证总吞吐不超过设定值。aria2 / yt-dlp 走各自的进程，不受这里限制。
@@ -988,6 +1042,9 @@ fn set_progress(task: &Shared, done: u64, total: u64, speed: f64) {
         }
         t.done = done;
         t.speed = speed;
+        if speed > t.peak_speed {
+            t.peak_speed = speed;
+        }
     }
 }
 
@@ -996,6 +1053,9 @@ fn set_io(task: &Shared, net: f64, disk: f64) {
     if let Ok(mut t) = task.lock() {
         t.net_speed = net;
         t.disk_speed = disk;
+        if net > t.peak_speed {
+            t.peak_speed = net;
+        }
     }
 }
 
@@ -1204,6 +1264,9 @@ pub struct Sources {
     active_from: Mutex<Vec<Option<Instant>>>,
     /// 已经成功交付过分块的镜像，之后不受试用额度限制
     proven: Vec<AtomicBool>,
+    /// 卡流/超时冷却到期时刻：期间 pick 优先避开该源，让其它就绪源接手；
+    /// 全部源都在冷却时仍会回退到冷却中的源（重连后再试），不会卡死
+    cool: Mutex<Vec<Option<Instant>>>,
 }
 
 impl Sources {
@@ -1218,6 +1281,7 @@ impl Sources {
         let active_from = list.iter().map(|_| None).collect();
         let mut proven = list.iter().map(|_| AtomicBool::new(false)).collect::<Vec<_>>();
         proven[0] = AtomicBool::new(true);
+        let cool = list.iter().map(|_| None).collect();
         Sources {
             list: Mutex::new(list),
             bad,
@@ -1227,6 +1291,7 @@ impl Sources {
             active_ns,
             active_from: Mutex::new(active_from),
             proven,
+            cool: Mutex::new(cool),
         }
     }
 
@@ -1260,19 +1325,40 @@ impl Sources {
         (b as f64 / ns as f64).max(0.05)
     }
 
+    /// 让某个源冷却一段时间：期间 pick 优先避开它（有其它就绪源时由别的源接手），
+    /// 冷却结束或没有别的源时仍可选中它重连
+    fn cool(&self, i: usize, dur: Duration) {
+        if let Ok(mut g) = self.cool.lock() {
+            if let Some(slot) = g.get_mut(i) {
+                *slot = Some(Instant::now() + dur);
+            }
+        }
+    }
+
+    /// 源是否还在卡流冷却期内
+    fn cooling(cool: &[Option<Instant>], i: usize, now: Instant) -> bool {
+        cool.get(i)
+            .and_then(|v| *v)
+            .map(|t| t > now)
+            .unwrap_or(false)
+    }
+
     /// 按分块序号做加权轮换：吞吐越高的源分到越多分块，重试时顺延；
-    /// 跳过失败、过慢和未就绪的源。
+    /// 跳过失败、过慢、卡流冷却中（有其它源时）和未就绪的源。
     /// 未验证过吞吐的镜像最多同时占 3 块：分块够多时才不至于只分到一块，
     /// 真慢的话 1 秒内就会被弃用，占用也只是很短时间。
     fn pick(&self, lane: usize, attempt: u32) -> Option<(usize, String)> {
         const PROBATION: usize = 3;
         let list = self.list.lock().unwrap();
+        let cool = self.cool.lock().unwrap();
         let n = list.len();
         if n == 0 {
             return None;
         }
-        // pass 0：正常挑选；pass 1：允许过慢的源；pass 2：忽略试用额度
-        for pass in 0..3 {
+        let now = Instant::now();
+        // pass 0：正常挑选；pass 1：允许过慢的源；pass 2：允许冷却中的源；
+        // pass 3：忽略试用额度（全部源都未验证/都在冷却时的最后兜底）
+        for pass in 0..4 {
             let mut cands: Vec<usize> = Vec::new();
             for k in 0..n {
                 let i = (lane + k) % n;
@@ -1282,7 +1368,10 @@ impl Sources {
                 if pass == 0 && self.slow[i].load(Ordering::Relaxed) {
                     continue;
                 }
-                if pass < 2
+                if pass <= 1 && Self::cooling(&cool, i, now) {
+                    continue;
+                }
+                if pass < 3
                     && !self.proven[i].load(Ordering::Relaxed)
                     && self.inflight[i].load(Ordering::Relaxed) >= PROBATION
                 {
@@ -2264,1020 +2353,6 @@ pub fn run_fast(
     Ok(out_path)
 }
 
-// ---------------- 常驻连接池下载器 ----------------
-//
-// 与 run_fast 的区别：所有连接共用一个 reqwest 客户端（keep-alive / HTTP/2），
-// 不再「每个分块起一个 curl 进程」。带来三点：
-//   1. 没有重复握手，起步快、吞吐稳；
-//   2. 段内可按字节切分：慢连接只交出「还没下的那半段」，已写字节不重下；
-//   3. 预留 1.25× 的连接，速度掉下来时备用连接立即接手（不用等握手）。
-
-const POOL_BOOT: u64 = 1 << 20;
-const POOL_MIN_SEG: u64 = 1 << 20;
-const POOL_MAX_SEG: u64 = 8 << 20;
-const POOL_UNIT_LIMIT: u64 = 262_144;
-
-fn pool_seg(size: u64, conns: usize) -> u64 {
-    let lanes = (conns as u64 * 4).max(1);
-    (size / lanes)
-        .clamp(POOL_MIN_SEG, POOL_MAX_SEG)
-        .min(size.max(1))
-}
-
-/// 续传粒度：1MB 起，超大文件自动放大，避免出现几十万个单元
-fn pool_unit(size: u64) -> u64 {
-    let mut unit = POOL_MIN_SEG;
-    while size / unit > POOL_UNIT_LIMIT {
-        unit <<= 1;
-    }
-    unit.min(size.max(1))
-}
-
-fn pool_client(conns: usize) -> Result<reqwest::blocking::Client, EngErr> {
-    reqwest::blocking::Client::builder()
-        // 批量下载靠「多条独立 TCP」叠加带宽；HTTP/2 会把几十条流塞进一条连接，
-        // 在高速链路上反而受单连接拥塞窗口限制，所以这里固定用 HTTP/1.1
-        .http1_only()
-        .pool_max_idle_per_host(conns.max(1) + 8)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(15))
-        // 单个分段请求的总时限：8MB 段至少 133KB/s 才算合格，
-        // 卡死的连接会被中断，worker 从断点继续（不重下已写字节）
-        .timeout(Duration::from_secs(60))
-        .user_agent(DEFAULT_UA)
-        .build()
-        .map_err(|e| EngErr::Fatal(format!("初始化 HTTP 连接池失败：{}", e)))
-}
-
-fn pool_request(
-    client: &reqwest::blocking::Client,
-    url: &str,
-    headers: &BTreeMap<String, String>,
-    start: u64,
-    end: u64,
-) -> reqwest::blocking::RequestBuilder {
-    let mut rb = client
-        .get(url)
-        .header(ACCEPT_ENCODING, "identity")
-        .header(RANGE, format!("bytes={}-{}", start, end));
-    for (k, v) in headers {
-        let kl = k.to_ascii_lowercase();
-        if kl == "range" || kl == "accept-encoding" || kl == "host" {
-            continue;
-        }
-        rb = rb.header(k.as_str(), v.as_str());
-    }
-    rb
-}
-
-fn cd_name(cd: &str) -> Option<String> {
-    cd.split(';').find_map(|seg| {
-        let seg = seg.trim();
-        seg.strip_prefix("filename=")
-            .map(|v| v.trim_matches('"').to_string())
-    })
-}
-
-/// 把 reqwest 的错误链展开：只看第一层通常只有一句「error sending request」
-fn err_chain(e: &dyn std::error::Error) -> String {
-    let mut s = e.to_string();
-    let mut cur = e.source();
-    while let Some(src) = cur {
-        s.push_str(": ");
-        s.push_str(&src.to_string());
-        cur = src.source();
-    }
-    s
-}
-
-/// 把「未完成的单元」合并成下载段，每段不超过 seg
-fn build_ranges(size: u64, unit: u64, seg: u64, done: &BTreeSet<u64>) -> Vec<(u64, u64)> {
-    let mut out = Vec::new();
-    let mut i = 0u64;
-    while i * unit < size {
-        let u_start = i * unit;
-        if done.contains(&u_start) {
-            i += 1;
-            continue;
-        }
-        let mut j = i;
-        while j * unit < size && !done.contains(&(j * unit)) {
-            j += 1;
-        }
-        let run_end = (j * unit).min(size) - 1;
-        let mut s = u_start;
-        while s <= run_end {
-            let e = (s + seg - 1).min(run_end);
-            out.push((s, e));
-            s = e + 1;
-        }
-        i = j;
-    }
-    out
-}
-
-struct PoolCtx {
-    client: reqwest::blocking::Client,
-    sources: Arc<Sources>,
-    headers: BTreeMap<String, String>,
-    file: Arc<File>,
-    counter: Arc<AtomicU64>,
-    counts: Vec<AtomicU32>,
-    unit: u64,
-    size: u64,
-    seg: u64,
-    min_split: u64,
-    io: Arc<IoStats>,
-    limiter: Arc<Limiter>,
-    cancel: Arc<AtomicBool>,
-    pause: Arc<AtomicBool>,
-    shutdown: AtomicBool,
-    fatal: Arc<Mutex<Option<String>>>,
-    task: Shared,
-    queue: Mutex<Vec<(u64, u64)>>,
-    done: Mutex<BTreeSet<u64>>,
-    /// 活跃流的中位速度（KB/s），用于判断「这条流是不是明显拖后腿」
-    median: AtomicU32,
-    /// 每条流的当前速度（KB/s），下标即 worker 槽位
-    rates: Vec<AtomicU32>,
-    /// 允许启动的备用连接数（spare 线程取走一个就转正）
-    spare_permits: AtomicUsize,
-    spare_started: AtomicUsize,
-    extra: usize,
-    active: AtomicUsize,
-    fails: AtomicUsize,
-    head_bytes: Arc<Mutex<Vec<u8>>>,
-    #[cfg(feature = "enhanced")]
-    rate: Option<Arc<TaskRate>>,
-}
-
-impl PoolCtx {
-    fn stop(&self) -> bool {
-        self.cancel.load(Ordering::SeqCst)
-            || self.pause.load(Ordering::SeqCst)
-            || self.shutdown.load(Ordering::SeqCst)
-            || self.fatal.lock().map(|g| g.is_some()).unwrap_or(false)
-    }
-
-    fn fail(&self, msg: impl Into<String>) {
-        if let Ok(mut g) = self.fatal.lock() {
-            if g.is_none() {
-                *g = Some(msg.into());
-            }
-        }
-    }
-
-    /// 写入一段数据，并按单元累计完成度
-    fn add_written(&self, off: u64, n: u64) {
-        self.counter.fetch_add(n, Ordering::Relaxed);
-        let mut pos = off;
-        let end = (off + n).min(self.size);
-        while pos < end {
-            let u = (pos / self.unit) as usize;
-            let u_start = u as u64 * self.unit;
-            let u_end = (u_start + self.unit).min(self.size);
-            let seg_end = end.min(u_end);
-            let add = (seg_end - pos) as u32;
-            if let Some(c) = self.counts.get(u) {
-                let prev = c.fetch_add(add, Ordering::Relaxed);
-                if prev as u64 + add as u64 >= u_end - u_start {
-                    if let Ok(mut d) = self.done.lock() {
-                        d.insert(u_start);
-                    }
-                }
-            }
-            pos = seg_end;
-        }
-    }
-
-    /// 启用一条备用连接（已有预热好的 TCP/TLS 连接在池子里等）
-    fn activate_spare(&self, why: &str) {
-        let started = self.spare_started.fetch_add(1, Ordering::Relaxed);
-        if started >= self.extra {
-            self.spare_started.fetch_sub(1, Ordering::Relaxed);
-            return;
-        }
-        self.spare_permits.fetch_add(1, Ordering::Relaxed);
-        log_line(&self.task, format!("启用备用连接：{}", why));
-    }
-
-    /// 下载 [off, end]；成功返回 true。失败时把剩余区间放回队列。
-    fn fetch_range(&self, mut off: u64, mut end: u64, slot: usize) -> bool {
-        if let Some(r) = self.rates.get(slot) {
-            r.store(0, Ordering::Relaxed);
-        }
-        let mut attempt = 0u32;
-        let mut splits = 0u32;
-        while off <= end {
-            if self.stop() {
-                return false;
-            }
-            if self.fails.load(Ordering::Relaxed) > 60 {
-                self.fail("多次重试仍失败：网络不稳或站点限流");
-                return false;
-            }
-            attempt += 1;
-            if attempt > 6 {
-                self.queue.lock().unwrap().push((off, end));
-                self.fails.fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
-            let (src_idx, src) = match self.sources.pick((off / self.seg) as usize, attempt - 1) {
-                Some(x) => x,
-                None => {
-                    self.fail("所有下载源都不可用");
-                    return false;
-                }
-            };
-            self.sources.begin(src_idx);
-            let t0 = Instant::now();
-            let start_off = off;
-            let resp = pool_request(&self.client, &src, &self.headers, off, end).send();
-            let mut reader = match resp {
-                Ok(r) => {
-                    let code = r.status().as_u16();
-                    if matches!(code, 401 | 404 | 410) {
-                        self.sources.end(src_idx);
-                        self.fail(status_text(code));
-                        return false;
-                    }
-                    if code == 403 || code == 429 || code >= 500 {
-                        self.sources.end(src_idx);
-                        // 人机验证/风控页不重试，直接给出指引
-                        if let Some(hint) = challenge_hint_resp(&r) {
-                            self.fail(hint);
-                            return false;
-                        }
-                        if src_idx > 0 {
-                            self.sources.mark_bad(src_idx);
-                        }
-                        if code == 429 {
-                            let cap = self.limiter.cap();
-                            if cap > 4 {
-                                self.limiter.shrink(cap * 3 / 4);
-                            }
-                        }
-                        thread::sleep(Duration::from_millis(400 * (attempt as u64).min(4)));
-                        continue;
-                    }
-                    if code != 206 && !(code == 200 && off == 0) {
-                        self.sources.end(src_idx);
-                        thread::sleep(Duration::from_millis(300));
-                        continue;
-                    }
-                    r
-                }
-                Err(e) => {
-                    self.sources.end(src_idx);
-                    if src_idx > 0 {
-                        self.sources.mark_bad(src_idx);
-                    }
-                    self.fails.fetch_add(1, Ordering::Relaxed);
-                    log_line(
-                        &self.task,
-                        format!("分块 {}–{} 连接失败：{}", off, end, err_chain(&e)),
-                    );
-                    thread::sleep(Duration::from_millis(500));
-                    continue;
-                }
-            };
-
-            let mut buf = vec![0u8; 256 * 1024];
-            let mut next_probe = 512 * 1024u64;
-            let mut net_err = false;
-            loop {
-                if self.stop() {
-                    self.sources.end(src_idx);
-                    return false;
-                }
-                if src_idx > 0 && self.sources.is_slow(src_idx) {
-                    net_err = true;
-                    break;
-                }
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let want = end - off + 1;
-                        let take = (n as u64).min(want) as usize;
-                        if take == 0 {
-                            break;
-                        }
-                        bandwidth().throttle(take as u64);
-                        #[cfg(feature = "enhanced")]
-                        if let Some(r) = &self.rate {
-                            r.throttle(take as u64);
-                        }
-                        let tw = Instant::now();
-                        if self.file.seek_write(&buf[..take], off).is_err() {
-                            self.sources.end(src_idx);
-                            self.fail("写入磁盘失败");
-                            return false;
-                        }
-                        self.io
-                            .disk_ns
-                            .fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        self.io
-                            .disk_bytes
-                            .fetch_add(take as u64, Ordering::Relaxed);
-                        self.add_written(off, take as u64);
-                        self.sources.note_bytes(src_idx, take as u64);
-                        off += take as u64;
-
-                        let written = off - start_off;
-                        if written >= next_probe {
-                            next_probe = written + (512 << 10);
-                            let secs = t0.elapsed().as_secs_f64().max(0.001);
-                            let kbps = (written as f64 / secs / 1024.0) as u32;
-                            if let Some(r) = self.rates.get(slot) {
-                                r.store(kbps, Ordering::Relaxed);
-                            }
-                            let med = self.median.load(Ordering::Relaxed);
-                            // 单流明显拖后腿：把剩余区间从中间切开交给别的连接，
-                            // 自己继续前半段；已写字节不重下（对应「末期慢」问题）。
-                            // 末期只剩少数几条流时，不看速度也切：反正空闲连接多，
-                            // 多切几段总比一条 0.07MB/s 的连接磨完最后 1MB 快。
-                            let active_now = self.active.load(Ordering::Relaxed);
-                            let tail = active_now <= 4;
-                            let floor = if tail { 256 << 10 } else { self.min_split };
-                            let limit = if tail { 6 } else { 2 };
-                            let slow = if tail {
-                                true
-                            } else {
-                                med > 0 && (kbps as f64) < med as f64 * 0.4
-                            };
-                            if splits < limit && secs >= 1.0 && end > off + floor && slow {
-                                let mid = off + (end - off) / 2;
-                                self.queue.lock().unwrap().push((mid + 1, end));
-                                end = mid;
-                                splits += 1;
-                                let why = format!(
-                                    "单流 {:.2} MB/s 低于中位 {:.2} MB/s，剩余段切半",
-                                    kbps as f64 / 1024.0,
-                                    med as f64 / 1024.0
-                                );
-                                self.activate_spare(&why);
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        net_err = true;
-                        break;
-                    }
-                }
-            }
-            self.sources.end(src_idx);
-            if off > end {
-                self.sources.prove(src_idx);
-                if let Some(r) = self.rates.get(slot) {
-                    r.store(0, Ordering::Relaxed);
-                }
-                return true;
-            }
-            if off > start_off {
-                // 有进展就重置重试计数，从断点继续
-                attempt = 0;
-                if net_err {
-                    self.fails.fetch_add(1, Ordering::Relaxed);
-                }
-                continue;
-            }
-            if net_err {
-                self.fails.fetch_add(1, Ordering::Relaxed);
-            }
-            thread::sleep(Duration::from_millis(300));
-        }
-        true
-    }
-}
-
-/// 连接池版直链下载：探测与首段合并、段内动态切分、备用连接接管
-pub fn run_pool(
-    task: Shared,
-    url: &str,
-    headers: &BTreeMap<String, String>,
-    out_dir: &Path,
-    conn: usize,
-) -> Result<PathBuf, EngErr> {
-    let _ = fs::create_dir_all(out_dir);
-    let pause = task
-        .lock()
-        .map(|t| t.pause.clone())
-        .unwrap_or_else(|_| Arc::new(AtomicBool::new(false)));
-    let cancel = task
-        .lock()
-        .map(|t| t.cancel.clone())
-        .unwrap_or_else(|_| Arc::new(AtomicBool::new(false)));
-
-    let conn = conn.max(1);
-    let extra = ((conn as f64 * 0.25).ceil() as usize).max(1).min(16);
-    #[cfg(feature = "enhanced")]
-    let rate = task.lock().ok().and_then(|t| t.rate.clone());
-    let client = pool_client(conn + extra)?;
-
-    let name0 = pick_name(out_dir, &sanitize_name(&filename_from_url(url)), None);
-    let mut out_path = out_dir.join(&name0);
-    let state_path = out_dir.join(format!("{}.dlkit.json", name0));
-
-    #[derive(serde::Serialize, serde::Deserialize, Default)]
-    struct State {
-        size: u64,
-        block: u64,
-        done: Vec<u64>,
-    }
-    let prev: State = fs::read_to_string(&state_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<State>(&s).ok())
-        .unwrap_or_default();
-    #[cfg(feature = "enhanced")]
-    log_line(
-        &task,
-        format!(
-            "目标：{}（{} 路 + {} 备用，单任务限速 {}）",
-            url,
-            conn,
-            extra,
-            match &rate {
-                Some(_) => "已启用",
-                None => "跟随全局",
-            }
-        ),
-    );
-    #[cfg(not(feature = "enhanced"))]
-    log_line(
-        &task,
-        format!("目标：{}（{} 路 + {} 备用）", url, conn, extra),
-    );
-    if !prev.done.is_empty() {
-        log_line(
-            &task,
-            format!("发现续传记录：已完成 {} 块，跳过已下载部分", prev.done.len()),
-        );
-    }
-
-    // 首段请求：同时完成「探测大小」和「下载第一段」，不给握手多付一次时间。
-    // 只用 1MB：太大会让首条连接独占大块，后面的 worker 分不到活，反而拖慢峰值。
-    let mut resp = pool_request(&client, url, headers, 0, POOL_BOOT - 1)
-        .send()
-        .map_err(|e| EngErr::Soft(format!("连接失败：{}", err_chain(&e))))?;
-    let code = resp.status().as_u16();
-    if matches!(code, 401 | 404 | 410) || code == 403 {
-        return Err(if matches!(code, 401 | 404 | 410) {
-            EngErr::Fatal(status_text(code))
-        } else {
-            EngErr::Soft(status_text(code))
-        });
-    }
-    if code >= 400 {
-        return Err(EngErr::Soft(status_text(code)));
-    }
-    let final_url = resp.url().to_string();
-    let head = resp.headers().clone();
-    let http_ver = if resp.version() == reqwest::Version::HTTP_2 {
-        "h2"
-    } else {
-        "h1.1"
-    };
-    let ranges = code == 206;
-    let size = if ranges {
-        head.get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.rsplit('/').next())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-    } else {
-        head.get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0)
-    };
-    log_line(
-        &task,
-        format!(
-            "探测：HTTP {} / {}，{}，大小 {}；最终地址 {}",
-            code,
-            http_ver,
-            if ranges { "支持分片" } else { "不支持分片" },
-            human_size(size),
-            final_url
-        ),
-    );
-    if ranges && size == 0 {
-        return Err(EngErr::Soft("无法从 Content-Range 获取文件大小".into()));
-    }
-
-    let name = head
-        .get(CONTENT_DISPOSITION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(cd_name)
-        .unwrap_or_else(|| filename_from_url(&final_url));
-    let final_name = pick_name(out_dir, &sanitize_name(&name), Some(&out_path));
-    if let Ok(mut t) = task.lock() {
-        if size > 0 {
-            t.total = size;
-        }
-        if t.name.is_empty() || t.name == "解析中…" {
-            t.name = final_name.clone();
-        }
-    }
-
-    let file = Arc::new(
-        OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&out_path)
-            .map_err(|e| EngErr::Fatal(format!("无法创建目标文件：{}", e)))?,
-    );
-
-    // 不支持 Range：当前这条连接就是单连接下载，边读边写
-    if !ranges || size == 0 {
-        if let Ok(mut t) = task.lock() {
-            t.message = "单连接下载中…".into();
-        }
-        log_line(&task, "目标不支持分片，单连接下载".into());
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut off = 0u64;
-        let mut last = Instant::now();
-        let mut last_off = 0u64;
-        loop {
-            if cancel.load(Ordering::SeqCst) || pause.load(Ordering::SeqCst) {
-                return Err(EngErr::Soft("已中断，进度已保留".into()));
-            }
-            match resp.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    bandwidth().throttle(n as u64);
-                    #[cfg(feature = "enhanced")]
-                    if let Some(r) = &rate {
-                        r.throttle(n as u64);
-                    }
-                    if file.seek_write(&buf[..n], off).is_err() {
-                        return Err(EngErr::Fatal("写入磁盘失败".into()));
-                    }
-                    off += n as u64;
-                    if last.elapsed() >= Duration::from_millis(300) {
-                        let secs = last.elapsed().as_secs_f64().max(0.001);
-                        let sp = (off - last_off) as f64 / 1048576.0 / secs;
-                        set_progress(&task, off, size.max(off), sp);
-                        last = Instant::now();
-                        last_off = off;
-                    }
-                }
-                Err(e) => return Err(EngErr::Soft(format!("下载中断：{}", e))),
-            }
-        }
-        let got = off;
-        if got == 0 {
-            return Err(EngErr::Soft("没有收到任何数据".into()));
-        }
-        if size > 0 && got != size {
-            return Err(EngErr::Soft(format!(
-                "收到 {} / {} 字节，可能被站点中断",
-                got, size
-            )));
-        }
-        set_progress(&task, got, got.max(size), 0.0);
-        drop(file);
-        if final_name != name0 {
-            out_path = rename_out(&out_path, out_dir, &final_name);
-        }
-        return Ok(out_path);
-    }
-
-    if file.metadata().map(|m| m.len()).unwrap_or(0) != size {
-        ensure_space(out_dir, size)?;
-        file.set_len(size)
-            .map_err(|e| EngErr::Fatal(format!("预分配磁盘空间失败：{}", e)))?;
-    }
-
-    let unit = pool_unit(size);
-    let seg = pool_seg(size, conn);
-    let min_split = (seg / 4).max(1 << 20);
-    let units = ((size + unit - 1) / unit) as usize;
-    let done: BTreeSet<u64> = if prev.size == size && prev.block == unit {
-        prev.done.into_iter().filter(|o| *o < size).collect()
-    } else {
-        BTreeSet::new()
-    };
-    let base: u64 = done
-        .iter()
-        .map(|&o| (o + unit).min(size) - o)
-        .sum();
-    let counts: Vec<AtomicU32> = (0..units)
-        .map(|i| {
-            let u_start = i as u64 * unit;
-            let len = ((u_start + unit).min(size) - u_start) as u32;
-            let full = done.contains(&u_start);
-            AtomicU32::new(if full { len } else { 0 })
-        })
-        .collect();
-    let counter = Arc::new(AtomicU64::new(base));
-
-    let boot_end = (POOL_BOOT - 1).min(size - 1);
-    let boot_done = (0..=boot_end / unit).all(|u| done.contains(&(u * unit)));
-    let mut queue = build_ranges(size, unit, seg, &done);
-    if !boot_done {
-        // 首段由已经打开的那条连接负责，别让 worker 重复下
-        queue.retain_mut(|(s, e)| {
-            if *s <= boot_end {
-                *s = boot_end + 1;
-            }
-            *s <= *e
-        });
-    }
-
-    // 镜像：校验通过后逐个加入（首段数据流会顺带填好比对用的开头字节）
-    let cands = if size >= 4 << 20 && std::env::var("DLKIT_NO_MIRROR").is_err() {
-        mirror_candidates_for(&[url, final_url.as_str()])
-    } else {
-        Vec::new()
-    };
-    let sources = Arc::new(Sources::new(final_url.clone(), cands.len()));
-    let head_bytes: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    for (i, curl_url) in cands.into_iter().enumerate() {
-        let sources_v = sources.clone();
-        let headers_v = headers.clone();
-        let head_v = head_bytes.clone();
-        let task_v = task.clone();
-        thread::spawn(move || {
-            if let Ok(()) = verify_mirror(&curl_url, size, &headers_v, &head_v) {
-                sources_v.set_url(i + 1, curl_url.clone());
-                log_line(
-                    &task_v,
-                    format!(
-                        "镜像已加入：{}（{} 源并行下载）",
-                        host_of(&curl_url).unwrap_or_else(|| curl_url.clone()),
-                        sources_v.ready()
-                    ),
-                );
-            }
-        });
-    }
-
-    if let Ok(mut t) = task.lock() {
-        t.message = format!("{} 路连接池下载中…", conn);
-    }
-    log_line(
-        &task,
-        format!(
-            "{} 个分块 × {:.2} MB，连接池 {} + 备用 {}，{}",
-            queue.len() + if boot_done { 0 } else { 1 },
-            seg as f64 / 1048576.0,
-            conn,
-            extra,
-            http_ver
-        ),
-    );
-
-    let ctx = Arc::new(PoolCtx {
-        client,
-        sources,
-        headers: headers.clone(),
-        file: file.clone(),
-        counter: counter.clone(),
-        counts,
-        unit,
-        size,
-        seg,
-        min_split,
-        io: Arc::new(IoStats::default()),
-        limiter: Arc::new(Limiter::new(conn)),
-        cancel: cancel.clone(),
-        pause: pause.clone(),
-        shutdown: AtomicBool::new(false),
-        fatal: Arc::new(Mutex::new(None)),
-        task: task.clone(),
-        queue: Mutex::new(queue),
-        done: Mutex::new(done),
-        median: AtomicU32::new(0),
-        rates: (0..conn + extra).map(|_| AtomicU32::new(0)).collect(),
-        spare_permits: AtomicUsize::new(0),
-        spare_started: AtomicUsize::new(0),
-        extra,
-        active: AtomicUsize::new(0),
-        fails: AtomicUsize::new(0),
-        head_bytes: head_bytes.clone(),
-        #[cfg(feature = "enhanced")]
-        rate,
-    });
-
-    // 首段：已经在传的这条连接直接写进文件
-    let boot = {
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            if boot_done {
-                return;
-            }
-            let mut off = 0u64;
-            let mut end = boot_end;
-            let t0 = Instant::now();
-            let mut next_probe = 2u64 << 20;
-            let mut splits = 0u32;
-            let mut buf = vec![0u8; 256 * 1024];
-            loop {
-                if ctx.stop() {
-                    break;
-                }
-                match resp.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let take = (n as u64).min(end - off + 1) as usize;
-                        if take == 0 {
-                            break;
-                        }
-                        bandwidth().throttle(take as u64);
-                        #[cfg(feature = "enhanced")]
-                        if let Some(r) = &ctx.rate {
-                            r.throttle(take as u64);
-                        }
-                        let tw = Instant::now();
-                        if ctx.file.seek_write(&buf[..take], off).is_err() {
-                            ctx.fail("写入磁盘失败");
-                            break;
-                        }
-                        ctx.io
-                            .disk_ns
-                            .fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        ctx.io
-                            .disk_bytes
-                            .fetch_add(take as u64, Ordering::Relaxed);
-                        if off < 1024 {
-                            if let Ok(mut h) = ctx.head_bytes.lock() {
-                                if h.len() < 1024 {
-                                    let from = (h.len() as u64).saturating_sub(off) as usize;
-                                    if from < take {
-                                        h.extend_from_slice(&buf[from..take]);
-                                    }
-                                }
-                            }
-                        }
-                        ctx.add_written(off, take as u64);
-                        off += take as u64;
-                        if take < n {
-                            break;
-                        }
-                        // 首段自己也可能落在慢连接上：剩余部分切一半出去
-                        if off >= next_probe {
-                            next_probe = off + (2 << 20);
-                            let secs = t0.elapsed().as_secs_f64().max(0.001);
-                            let kbps = (off as f64 / secs / 1024.0) as u32;
-                            let med = ctx.median.load(Ordering::Relaxed);
-                            let tail = ctx.active.load(Ordering::Relaxed) <= 4;
-                            let floor = if tail { 256 << 10 } else { ctx.min_split };
-                            let limit = if tail { 6 } else { 2 };
-                            let slow = if tail {
-                                true
-                            } else {
-                                med > 0 && (kbps as f64) < med as f64 * 0.4
-                            };
-                            if splits < limit && end > off + floor && slow {
-                                let mid = off + (end - off) / 2;
-                                ctx.queue.lock().unwrap().push((mid + 1, end));
-                                end = mid;
-                                splits += 1;
-                                ctx.activate_spare("首段偏慢，剩余段切半");
-                            }
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        })
-    };
-
-    let mut handles = Vec::new();
-    for id in 0..conn + extra {
-        let ctx = ctx.clone();
-        let is_spare = id >= conn;
-        handles.push(thread::spawn(move || {
-            if is_spare {
-                // 备用连接：等许可。连接本身已经预热在池子里，转正即可开工
-                while !ctx.stop() {
-                    if ctx.spare_permits.load(Ordering::Relaxed) > 0
-                        && !ctx.queue.lock().unwrap().is_empty()
-                    {
-                        ctx.spare_permits.fetch_sub(1, Ordering::Relaxed);
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(60));
-                }
-                if ctx.stop() {
-                    return;
-                }
-            }
-            let mut idle_from: Option<Instant> = None;
-            loop {
-                if ctx.stop() {
-                    return;
-                }
-                // 先占一个「在途」名额再取活：监视线程据此判断是否还有人在干活
-                ctx.active.fetch_add(1, Ordering::Relaxed);
-                let next = ctx.queue.lock().unwrap().pop();
-                let (s, e) = match next {
-                    Some(x) => {
-                        idle_from = None;
-                        x
-                    }
-                    None => {
-                        ctx.active.fetch_sub(1, Ordering::Relaxed);
-                        if ctx.shutdown.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        // 队列暂时空了先别走：末期还会切出新段，留着接活
-                        let t0 = *idle_from.get_or_insert_with(Instant::now);
-                        if t0.elapsed() > Duration::from_millis(1500) {
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(50));
-                        continue;
-                    }
-                };
-                ctx.fetch_range(s, e, id);
-                ctx.active.fetch_sub(1, Ordering::Relaxed);
-            }
-        }));
-    }
-
-    // 备用连接预热：先把 TCP/TLS 建好放进池子，需要时直接开工，不再等握手
-    if ranges && extra > 0 {
-        let ctx_w = ctx.clone();
-        let url_w = final_url.clone();
-        let headers_w = headers.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(300));
-            let mut hs = Vec::new();
-            for _ in 0..ctx_w.extra {
-                let client = ctx_w.client.clone();
-                let url = url_w.clone();
-                let headers = headers_w.clone();
-                hs.push(thread::spawn(move || {
-                    if let Ok(mut r) = pool_request(&client, &url, &headers, 0, 0).send() {
-                        let mut b = [0u8; 1];
-                        let _ = r.read(&mut b);
-                    }
-                }));
-            }
-            for h in hs {
-                let _ = h.join();
-            }
-        });
-    }
-
-    // 监视：进度、速度、中位数、备用触发、状态落盘
-    let mut last_done = counter.load(Ordering::Relaxed);
-    let mut last_t = Instant::now();
-    let mut speed = 0.0f64;
-    let mut peak = 0.0f64;
-    let mut low_streak = 0u32;
-    let mut last_save = Instant::now();
-    let mut last_median = Instant::now();
-    let mut smooth_disk = 0.0f64;
-    let mut snap = (0u64, 0u64);
-    loop {
-        let now = Instant::now();
-        let cur = counter.load(Ordering::Relaxed).min(size);
-        let dt = now.duration_since(last_t).as_secs_f64();
-        if dt >= 0.3 {
-            let inst = cur.saturating_sub(last_done) as f64 / 1048576.0 / dt;
-            speed = if speed == 0.0 {
-                inst
-            } else {
-                speed * 0.65 + inst * 0.35
-            };
-            set_progress(&task, cur, size, speed);
-
-            let db = ctx.io.disk_bytes.load(Ordering::Relaxed);
-            let dn = ctx.io.disk_ns.load(Ordering::Relaxed);
-            let disk_inst = if dn > snap.1 && db >= snap.0 {
-                (db - snap.0) as f64 / ((dn - snap.1) as f64 / 1e9) / 1048576.0
-            } else {
-                smooth_disk
-            };
-            smooth_disk = if smooth_disk == 0.0 {
-                disk_inst
-            } else {
-                smooth_disk * 0.6 + disk_inst * 0.4
-            };
-            snap = (db, dn);
-            set_io(&task, speed, smooth_disk);
-            if speed > peak {
-                peak = speed;
-            }
-            last_done = cur;
-            last_t = now;
-        }
-        if now.duration_since(last_median) >= Duration::from_secs(1) {
-            last_median = now;
-            let mut v: Vec<u32> = ctx
-                .rates
-                .iter()
-                .map(|r| r.load(Ordering::Relaxed))
-                .filter(|v| *v > 0)
-                .collect();
-            if !v.is_empty() {
-                v.sort_unstable();
-                ctx.median.store(v[v.len() / 2], Ordering::Relaxed);
-            }
-            // 多源：明显慢于最快源的镜像不再分配新分块
-            let ready = ctx.sources.ready_flags();
-            if ready.iter().filter(|r| **r).count() > 1 {
-                let speeds: Vec<f64> = (0..ready.len())
-                    .map(|i| if ready[i] { ctx.sources.speed_of(i) } else { 0.0 })
-                    .collect();
-                let fastest = speeds.iter().cloned().fold(0.0f64, f64::max);
-                if fastest >= 0.5 {
-                    for i in 1..speeds.len() {
-                        if ready[i]
-                            && speeds[i] > 0.0
-                            && speeds[i] < fastest * 0.25
-                            && ctx.sources.mark_slow(i)
-                        {
-                            log_line(
-                                &ctx.task,
-                                format!("镜像过慢（{:.2} MB/s），不再使用", speeds[i]),
-                            );
-                        }
-                    }
-                }
-            }
-            // 整体吞吐明显低于峰值、且还有排队分块时，才启用备用
-            let pending = !ctx.queue.lock().unwrap().is_empty();
-            if pending && peak > 2.0 && speed < peak * 0.6 {
-                low_streak += 1;
-            } else {
-                low_streak = 0;
-            }
-            if pending && low_streak >= 2 {
-                low_streak = 0;
-                let why = format!("整体 {:.2} MB/s 低于峰值 {:.2} MB/s", speed, peak);
-                ctx.activate_spare(&why);
-            }
-        }
-        if now.duration_since(last_save) >= Duration::from_secs(2) {
-            last_save = now;
-            save_block_state(&state_path, size, unit, &ctx.done.lock().unwrap());
-        }
-
-        let idle = ctx.queue.lock().unwrap().is_empty()
-            && ctx.active.load(Ordering::Relaxed) == 0
-            && boot.is_finished();
-        if idle || ctx.stop() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(120));
-    }
-
-    ctx.shutdown.store(true, Ordering::SeqCst);
-    let _ = boot.join();
-    for h in handles {
-        let _ = h.join();
-    }
-    save_block_state(&state_path, size, unit, &ctx.done.lock().unwrap());
-
-    if let Some(msg) = ctx.fatal.lock().unwrap().take() {
-        return Err(EngErr::Fatal(msg));
-    }
-    if pause.load(Ordering::SeqCst) {
-        return Err(EngErr::Soft("已暂停，进度已保留".into()));
-    }
-    if cancel.load(Ordering::SeqCst) {
-        return Err(EngErr::Soft("已取消，进度已保留".into()));
-    }
-    let finished = ctx.done.lock().unwrap().len();
-    if finished < units {
-        return Err(EngErr::Soft(format!(
-            "已完成 {}/{} 块，进度已保留，重新运行可续传",
-            finished, units
-        )));
-    }
-    let _ = fs::remove_file(&state_path);
-    set_progress(&task, size, size, 0.0);
-    let elapsed = task
-        .lock()
-        .map(|t| t.started.elapsed().as_secs_f32())
-        .unwrap_or(0.0);
-    log_line(
-        &task,
-        format!(
-            "完成：{}，用时 {:.1}s，平均 {:.2} MB/s",
-            human_size(size),
-            elapsed,
-            if elapsed > 0.0 {
-                size as f64 / 1048576.0 / elapsed as f64
-            } else {
-                0.0
-            }
-        ),
-    );
-    drop(file);
-    drop(ctx);
-    if final_name != name0 {
-        out_path = rename_out(&out_path, out_dir, &final_name);
-    }
-    Ok(out_path)
-}
-
 fn rename_out(from: &Path, dir: &Path, final_name: &str) -> PathBuf {
     let mut target = dir.join(final_name);
     if target == from {
@@ -3296,6 +2371,7 @@ fn rename_out(from: &Path, dir: &Path, final_name: &str) -> PathBuf {
     }
 }
 
+#[allow(dead_code)]
 pub fn run_turbo(
     task: Shared,
     url: &str,
@@ -4563,16 +3639,10 @@ fn run_openlist(task: Shared, root: &Path, url: &str, dir: &Path, conn: usize, u
         return Err(EngErr::Fatal("OpenList 未返回直链".into()));
     }
     let raw = if raw.starts_with('/') { format!("{}{}", base, raw) } else { raw };
-    let name = info.get("name").and_then(|v| v.as_str()).unwrap_or("download.bin").to_string();
 
     let headers = default_headers();
-    let mut pr = probe(&raw, &headers)?;
-    pr.name = sanitize_name(&name);
-    if pr.ranges {
-        run_turbo(task.clone(), &pr.url, &headers, &pr, dir, conn)
-    } else {
-        run_aria2_uri(task, root, &raw, dir, &headers, conn, false)
-    }
+    // 统一走连接池引擎：OpenList 直链同样享受动态切分、尾段细分和自适应并发
+    run_pool(task, &raw, &headers, dir, conn)
 }
 
 pub fn default_headers() -> BTreeMap<String, String> {
@@ -4635,6 +3705,13 @@ pub fn spawn_ext(
             t.status = Status::Running;
             t.message = "正在识别…".into();
             t.started = Instant::now();
+            // 基准统计随每次启动清零（完成状态下保留，供 --bench 读取）
+            t.peak_speed = 0.0;
+            t.ttfb_ms = 0;
+            t.t90_ms = 0;
+            t.finish_ms = 0;
+            t.flow_hist = [0; FLOW_BUCKETS];
+            t.flow_samples = 0;
         }
         let (url, kind) = {
             let t = task.lock().unwrap();
